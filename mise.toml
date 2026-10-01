@@ -1,0 +1,22 @@
+[tasks.build]
+description = "Build Rio in release mode"
+dir = "{{config_root}}"
+run = "cargo build -p rioterm --release"
+run_windows = "pwsh -NoProfile -File build.ps1"
+
+[tasks.install]
+description = "Build Rio, back up and replace the closed Windows executable"
+dir = "{{config_root}}"
+run_windows = "pwsh -NoProfile -File install.ps1"
+
+[tasks.update]
+description = "Build, back up and restart Rio on Windows or macOS (default ~/Applications/Rio.app)"
+dir = "{{config_root}}"
+run = '''
+[ "$(uname -s)" = Darwin ] || exit 0
+if ! cargo --version >/dev/null 2>&1 && [ -x "$HOME/.cargo/bin/cargo" ]; then
+  export PATH="$HOME/.cargo/bin:$PATH"
+fi
+/usr/bin/swift update-macos.swift
+'''
+run_windows = "pwsh -NoProfile -File install.ps1 -Update"
