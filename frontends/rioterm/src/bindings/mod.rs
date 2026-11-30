@@ -16,6 +16,7 @@ use rio_window::keyboard::Key::*;
 use rio_window::keyboard::NamedKey::*;
 use rio_window::keyboard::{Key, KeyLocation, ModifiersState, PhysicalKey};
 use std::fmt::Debug;
+use std::path::Path;
 // use rio_window::platform::scancode::PhysicalKeyExtScancode;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -304,10 +305,13 @@ impl From<String> for Action {
             if let Some(matched) = capture.get(1) {
                 let program = match matched.as_str().split_once(' ') {
                     Some((name, args)) => Program::WithArgs {
-                        program: name.to_owned(),
+                        program: expand_home(name, dirs::home_dir().as_deref()),
                         args: args.split(' ').map(str::to_owned).collect(),
                     },
-                    None => Program::Just(matched.as_str().to_owned()),
+                    None => Program::Just(expand_home(
+                        matched.as_str(),
+                        dirs::home_dir().as_deref(),
+                    )),
                 };
                 return Action::Run {
                     program,
@@ -1362,6 +1366,22 @@ pub fn platform_key_bindings(_: bool, _: bool, _: ConfigKeyboard) -> Vec<KeyBind
     vec![]
 }
 
+/// Lets one shared config name a helper under the home directory on every
+/// platform. Runs after the action is lowercased, so the home path keeps its case.
+fn expand_home(program: &str, home: Option<&Path>) -> String {
+    let rest = program
+        .strip_prefix("~/")
+        .or_else(|| program.strip_prefix("~\\"));
+    match (rest, home) {
+        // A rooted rest would replace the home in join().
+        (Some(rest), Some(home)) => home
+            .join(rest.trim_start_matches(['/', '\\']))
+            .to_string_lossy()
+            .into_owned(),
+        _ => program.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1635,6 +1655,25 @@ mod tests {
             assert_eq!(program.program(), "helper");
             assert_eq!(program.args(), &["set-english"]);
         }
+    }
+
+    #[test]
+    fn run_bindings_resolve_home_relative_programs() {
+        let home = dirs::home_dir().unwrap();
+        for prefix in ["~/", "~\\", "~//"] {
+            let action = Action::from(format!("run({prefix}.local/bin/helper ~/arg)"));
+            let Action::Run { program, .. } = action else {
+                panic!("{prefix} must still run a command");
+            };
+            let expected = home.join(".local/bin/helper");
+            assert_eq!(program.program(), expected.to_str().unwrap(), "{prefix}");
+            assert_eq!(program.args(), &["~/arg"], "arguments stay as written");
+        }
+        assert_eq!(
+            expand_home("~/helper", None),
+            "~/helper",
+            "an unknown home leaves the program as written"
+        );
     }
 
     #[test]
