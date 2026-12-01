@@ -24,6 +24,7 @@
   withWayland ? stdenv.hostPlatform.isLinux,
   wayland,
   shaderc,
+  oniguruma,
   ...
 }: let
   readTOML = f: builtins.fromTOML (builtins.readFile f);
@@ -70,18 +71,20 @@ in
 
     cargoBuildFlags = "-p rioterm";
 
-    buildInputs = rlinkLibs ++ (lib.optionals stdenv.hostPlatform.isDarwin [darwin.libutil]);
+    # nixpkgs cargo hooks set RUSTONIG_SYSTEM_LIBONIG, so onig_sys links this
+    # oniguruma through pkg-config instead of building its bundled copy.
+    buildInputs = rlinkLibs ++ [oniguruma] ++ (lib.optionals stdenv.hostPlatform.isDarwin [darwin.libutil]);
     runtimeDependencies = rlinkLibs;
 
     nativeBuildInputs =
       [
         rustPlatform.bindgenHook
         ncurses
+        pkg-config
         shaderc
       ]
       ++ lib.optionals stdenv.hostPlatform.isLinux [
         cmake
-        pkg-config
         autoPatchelfHook
       ];
 
@@ -112,7 +115,8 @@ in
 
     buildNoDefaultFeatures = true;
     buildFeatures = (lib.optionals withX11 ["x11"]) ++ (lib.optionals withWayland ["wayland"]);
-    checkType = "debug";
+    # librio tests spawn /usr/bin/login, which the macOS build sandbox denies.
+    doCheck = false;
     meta = {
       description = rioToml.package.description;
       longDescription = rioToml.package.extended-description;
