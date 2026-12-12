@@ -199,6 +199,17 @@ pub enum Program {
 }
 
 impl Program {
+    fn from_run(command: &str) -> Option<Self> {
+        let mut parts = command.split(' ');
+        let program = expand_program_variables(parts.next()?)?;
+        let args: Vec<_> = parts.map(str::to_owned).collect();
+        Some(if args.is_empty() {
+            Self::Just(program)
+        } else {
+            Self::WithArgs { program, args }
+        })
+    }
+
     pub fn program(&self) -> &str {
         match self {
             Program::Just(program) => program,
@@ -221,8 +232,8 @@ impl Action {
 }
 
 impl From<String> for Action {
-    fn from(action: String) -> Action {
-        let action = action.to_lowercase();
+    fn from(original: String) -> Action {
+        let action = original.to_lowercase();
 
         let action_from_string = match action.as_str() {
             "paste" => Some(Action::Paste),
@@ -299,21 +310,15 @@ impl From<String> for Action {
             }
         }
 
-        let re = regex::Regex::new(r"run\(([^()]+)\)").unwrap();
-        for capture in re.captures_iter(&action) {
-            if let Some(matched) = capture.get(1) {
-                let program = match matched.as_str().split_once(' ') {
-                    Some((name, args)) => Program::WithArgs {
-                        program: name.to_owned(),
-                        args: args.split(' ').map(str::to_owned).collect(),
-                    },
-                    None => Program::Just(matched.as_str().to_owned()),
-                };
-                return Action::Run {
-                    program,
-                    consume: true,
-                };
-            }
+        let re = regex::Regex::new(r"(?i)run\(([^()]+)\)").unwrap();
+        if let Some(command) = re.captures(&original) {
+            let Some(program) = Program::from_run(&command[1]) else {
+                return Action::None;
+            };
+            return Action::Run {
+                program,
+                consume: true,
+            };
         }
 
         let re = regex::Regex::new(r"scroll\(([^()]+)\)").unwrap();
@@ -1035,7 +1040,7 @@ pub fn config_key_bindings(
                     b.action.is_passthrough_run() != passthrough
                         || !b.triggers_match(&key_binding)
                 });
-                tracing::info!("added a new key_binding: {:?}", key_binding);
+                tracing::info!("added a new key_binding: {:?}", key_binding.trigger);
                 if passthrough {
                     // Launch before the regular binding, which may finish handling the key.
                     bindings.insert(0, key_binding);
@@ -1362,6 +1367,22 @@ pub fn platform_key_bindings(_: bool, _: bool, _: ConfigKeyboard) -> Vec<KeyBind
     vec![]
 }
 
+fn expand_program_variables(mut path: &str) -> Option<String> {
+    let mut expanded = String::new();
+    while let Some((prefix, rest)) = path.split_once("${") {
+        let (name, suffix) = rest.split_once('}')?;
+        let value = std::env::var(name).ok()?;
+        if value.is_empty() {
+            return None;
+        }
+        expanded.push_str(prefix);
+        expanded.push_str(&value);
+        path = suffix;
+    }
+    expanded.push_str(path);
+    Some(expanded)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1635,6 +1656,42 @@ mod tests {
             assert_eq!(program.program(), "helper");
             assert_eq!(program.args(), &["set-english"]);
         }
+    }
+
+    #[test]
+    fn run_expands_environment_variables_only_in_the_program() {
+        let action =
+            Action::from("Run(${CARGO_MANIFEST_DIR}/MyTool --File=${HOME})".to_owned());
+        let Action::Run { program, .. } = action else {
+            panic!("the command must run");
+        };
+        assert_eq!(
+            program.program(),
+            concat!(env!("CARGO_MANIFEST_DIR"), "/MyTool")
+        );
+        assert_eq!(program.args(), &["--File=${HOME}"]);
+    }
+
+    #[test]
+    fn a_program_without_arguments_can_use_multiple_variables() {
+        let action =
+            Action::from("run(${CARGO_MANIFEST_DIR}/${CARGO_PKG_NAME})".to_owned());
+        let Action::Run { program, .. } = action else {
+            panic!("the command must run");
+        };
+        assert_eq!(
+            program.program(),
+            concat!(env!("CARGO_MANIFEST_DIR"), "/", env!("CARGO_PKG_NAME"))
+        );
+        assert!(program.args().is_empty());
+    }
+
+    #[test]
+    fn a_missing_variable_does_not_turn_a_run_binding_into_a_different_command() {
+        assert_eq!(
+            Action::from("Run(${RIO_UNSET_TEST_DIRECTORY}/helper)".to_owned()),
+            Action::None
+        );
     }
 
     #[test]
