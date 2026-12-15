@@ -4,6 +4,7 @@ use rio_backend::crosswords::pos::{Column, Line, Pos};
 use rio_backend::crosswords::square::Wide;
 use rio_backend::crosswords::Crosswords;
 use rio_backend::event::EventListener;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -209,45 +210,24 @@ impl HintState {
         regex: &onig::Regex,
         hint: Rc<Hint>,
     ) {
-        // Get the visible area of the terminal
         let grid = &term.grid;
         let display_offset = grid.display_offset();
         let visible_lines = grid.screen_lines();
 
-        // Scan each visible line for matches
         for line_idx in 0..visible_lines {
             let line = Line(line_idx as i32 - display_offset as i32);
             if line < Line(0) || line.0 >= grid.total_lines() as i32 {
                 continue;
             }
 
-            // Extract text from the line
-            let line_text = self.extract_line_text(term, line);
-
-            // Find all matches in this line. Onig yields (byte_start, byte_end);
-            for (start, end) in regex.find_iter(&line_text) {
-                let start_col = Column(line_text[..start].chars().count());
-                let mut match_text = line_text[start..end].to_string();
-
-                // Apply post-processing if enabled
-                if hint.post_processing {
-                    match_text.truncate(trim_match_tail(&match_text));
-                    if match_text.is_empty() {
-                        continue;
-                    }
-                }
-
-                let end_col =
-                    Column(start_col.0 + match_text.chars().count().saturating_sub(1));
-
-                let hint_match = HintMatch {
-                    text: match_text,
-                    start: Pos::new(line, start_col),
-                    end: Pos::new(line, end_col),
-                    hint: hint.clone(),
+            let row = LogicalLine::from_rows(term, line.0, line.0);
+            for (start, end) in regex.find_iter(row.text.trim_end()) {
+                let Some(range) = row.match_range(start, end, hint.post_processing)
+                else {
+                    continue;
                 };
-
-                self.matches.push(hint_match);
+                self.matches
+                    .push(row.grid_match(term, range).with_hint(hint.clone()));
             }
         }
     }
@@ -306,22 +286,6 @@ impl HintState {
                 col = end_col;
             }
         }
-    }
-
-    fn extract_line_text<T: EventListener>(
-        &self,
-        term: &rio_backend::crosswords::Crosswords<T>,
-        line: Line,
-    ) -> String {
-        let grid = &term.grid;
-        let mut text = String::new();
-
-        for col in 0..grid.columns() {
-            let cell = &grid[line][Column(col)];
-            text.push(cell.c());
-        }
-
-        text.trim_end().to_string()
     }
 
     fn generate_labels(&mut self) {
@@ -391,6 +355,17 @@ pub struct GridMatch {
     pub text: String,
 }
 
+impl GridMatch {
+    pub fn with_hint(self, hint: Rc<Hint>) -> HintMatch {
+        HintMatch {
+            text: self.text,
+            start: self.start,
+            end: self.end,
+            hint,
+        }
+    }
+}
+
 /// The logical (unwrapped) line under a point: its text plus the source
 /// cell of every byte, so regex byte offsets anchor back to cells.
 ///
@@ -443,38 +418,7 @@ impl LogicalLine {
             end_line += 1;
         }
 
-        // Record the source cell of every byte. Wide-char spacers are
-        // skipped so the text holds each character once; blank (`\0`)
-        // cells read as spaces, matching what is on screen; zero-width
-        // marks are emitted with their base character, every byte
-        // mapping back to the same cell.
-        let rows = (end_line - start_line + 1) as usize;
-        let mut text = String::with_capacity(rows * cols);
-        let mut map: Vec<Pos> = Vec::with_capacity(rows * cols);
-        for l in start_line..=end_line {
-            let line = Line(l);
-            for c in 0..cols {
-                let col = Column(c);
-                let pos = Pos::new(line, col);
-                let square = &term.grid[line][col];
-                if matches!(square.wide(), Wide::Spacer | Wide::LeadingSpacer) {
-                    continue;
-                }
-                for (i, ch) in term.grid.cell_text(pos).enumerate() {
-                    let ch = if i == 0 && ch == '\0' { ' ' } else { ch };
-                    text.push(ch);
-                    for _ in 0..ch.len_utf8() {
-                        map.push(pos);
-                    }
-                }
-            }
-        }
-        while text.ends_with(' ') {
-            text.pop();
-            map.pop();
-        }
-
-        Some(LogicalLine { text, map })
+        Some(Self::from_rows(term, start_line, end_line))
     }
 
     /// Find the regex match covering `point` in this line.
@@ -492,9 +436,7 @@ impl LogicalLine {
         regex: &onig::Regex,
         post_processing: bool,
     ) -> Option<GridMatch> {
-        let cols = term.columns();
         let text = &self.text;
-        let map = &self.map;
 
         // Manual search loop instead of `find_iter` so each attempt
         // carries a retry budget. The text is terminal output, i.e.
@@ -537,43 +479,85 @@ impl LogicalLine {
             // Guard against a stalled loop on an empty match.
             offset = m_end.max(m_start + 1);
 
-            if m_start >= m_end || m_end > map.len() {
+            let Some(range) = self.match_range(m_start, m_end, post_processing) else {
                 continue;
-            }
-            let start = map[m_start];
-            if point < start {
-                // Matches arrive in order; everything further is past
-                // the point.
+            };
+            if point < self.map[range.start] {
                 break;
             }
-
-            let trimmed_len = if post_processing {
-                trim_match_tail(&text[m_start..m_end])
-            } else {
-                m_end - m_start
-            };
-            if trimmed_len == 0 {
-                continue;
+            if point <= self.map[range.end - 1] {
+                return Some(self.grid_match(term, range));
             }
-            let mut end = map[m_start + trimmed_len - 1];
-            if point > end {
-                continue;
-            }
+        }
+        None
+    }
 
-            // A match ending on a wide character owns its spacer cell
-            // too, so the hover underline covers the full glyph.
-            if end.col.0 + 1 < cols && term.grid[end.row][end.col].wide() == Wide::Wide {
-                end.col = Column(end.col.0 + 1);
+    fn from_rows<T: EventListener>(
+        term: &Crosswords<T>,
+        start_line: i32,
+        end_line: i32,
+    ) -> Self {
+        let cols = term.columns();
+        let rows = (end_line - start_line + 1) as usize;
+        let mut text = String::with_capacity(rows * cols);
+        let mut map: Vec<Pos> = Vec::with_capacity(rows * cols);
+        for l in start_line..=end_line {
+            let line = Line(l);
+            for c in 0..cols {
+                let col = Column(c);
+                let pos = Pos::new(line, col);
+                let square = &term.grid[line][col];
+                if matches!(square.wide(), Wide::Spacer | Wide::LeadingSpacer) {
+                    continue;
+                }
+                for (i, ch) in term.grid.cell_text(pos).enumerate() {
+                    let ch = if i == 0 && ch == '\0' { ' ' } else { ch };
+                    text.push(ch);
+                    for _ in 0..ch.len_utf8() {
+                        map.push(pos);
+                    }
+                }
             }
-
-            return Some(GridMatch {
-                start,
-                end,
-                text: text[m_start..m_start + trimmed_len].to_string(),
-            });
+        }
+        while text.ends_with(' ') {
+            text.pop();
+            map.pop();
         }
 
-        None
+        Self { text, map }
+    }
+
+    fn match_range(
+        &self,
+        start: usize,
+        end: usize,
+        post_processing: bool,
+    ) -> Option<Range<usize>> {
+        let text = self.text.get(start..end)?;
+        let len = if post_processing {
+            trim_match_tail(text)
+        } else {
+            text.len()
+        };
+        (len > 0).then_some(start..start + len)
+    }
+
+    fn grid_match<T: EventListener>(
+        &self,
+        term: &Crosswords<T>,
+        range: Range<usize>,
+    ) -> GridMatch {
+        let mut end = self.map[range.end - 1];
+        if end.col.0 + 1 < term.columns()
+            && term.grid[end.row][end.col].wide() == Wide::Wide
+        {
+            end.col = Column(end.col.0 + 1);
+        }
+        GridMatch {
+            start: self.map[range.start],
+            end,
+            text: self.text[range].to_string(),
+        }
     }
 }
 
@@ -696,7 +680,7 @@ pub fn resolve_path_for_opening(text: &str, cwd: Option<&Path>) -> Option<PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rio_backend::config::hints::{HintAction, HintInternalAction};
+    use rio_backend::config::hints::{HintAction, HintInternalAction, Hints};
 
     #[test]
     fn test_label_generator() {
@@ -1008,6 +992,36 @@ mod tests {
         }
 
         term
+    }
+
+    #[test]
+    fn keyboard_hints_distinguish_paths_with_a_wide_prefix() {
+        let term = mock_term("보고서 R/41차-결과.html R/41차-분석-보고서.html");
+        let mut state = HintState::new("jf".into());
+        state.start(Rc::new(Hint {
+            regex: Some(r"[\p{L}\p{N}.-]+/[\p{L}\p{N}.-]+".into()),
+            post_processing: false,
+            ..Hints::default().rules.remove(0)
+        }));
+        state.update_matches(&term);
+
+        let selected = state.keyboard_input(&term, 'f').unwrap();
+        assert_eq!(selected.text, "R/41차-분석-보고서.html");
+        assert_eq!(selected.start, Pos::new(Line(0), Column(24)));
+        assert_eq!(selected.end, Pos::new(Line(0), Column(46)));
+    }
+
+    #[test]
+    fn keyboard_hint_highlights_the_whole_last_glyph_before_punctuation() {
+        let term = mock_term("https://a/한.");
+        let hints = Hints::default();
+        let mut state = HintState::new(hints.alphabet);
+        state.start(Rc::new(hints.rules[0].clone()));
+        state.update_matches(&term);
+
+        let url = &state.matches()[0];
+        assert_eq!(url.text, "https://a/한");
+        assert_eq!(url.end, Pos::new(Line(0), Column(11)));
     }
 
     fn url_regex() -> onig::Regex {

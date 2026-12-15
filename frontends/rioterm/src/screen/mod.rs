@@ -2362,12 +2362,7 @@ impl Screen<'_> {
                             hint_config.post_processing,
                         )
                     }) {
-                        return Some(crate::hints::HintMatch {
-                            text: m.text,
-                            start: m.start,
-                            end: m.end,
-                            hint: hint_config.clone(),
-                        });
+                        return Some(m.with_hint(hint_config.clone()));
                     }
                 }
             }
