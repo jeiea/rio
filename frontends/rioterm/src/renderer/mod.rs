@@ -1187,6 +1187,79 @@ impl rio_grid::GridPalette for Renderer {
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+mod grid_symbol_tests {
+    use super::*;
+    use rio_backend::sugarloaf::grid::CellText;
+
+    #[test]
+    fn shortcut_symbols_leave_the_following_key_clear() {
+        use rio_backend::crosswords::grid::row::Row;
+        use rio_backend::crosswords::pos::Column;
+        use rio_backend::crosswords::square::Square;
+        use rio_backend::sugarloaf::font::FontLibrary;
+        use rio_backend::sugarloaf::grid::{cpu::CpuGridRenderer, GridRenderer};
+
+        let mut config = Config::default();
+        config.fonts.family = Some("Lucida Grande".into());
+        let renderer = Renderer::new(&config);
+        let (fonts, _) = FontLibrary::new(config.fonts);
+        let mut rasterizer = rio_grid::GridGlyphRasterizer::new();
+        let mut grid = GridRenderer::Cpu(CpuGridRenderer::new(7, 1));
+        let mut fg = Vec::new();
+        let mut row = Row::new(7);
+        for (col, ch) in "\u{2303}\u{2325}\u{21e7}F\u{2325} \u{2325}"
+            .chars()
+            .enumerate()
+        {
+            row[Column(col)] = Square::from_char(ch);
+        }
+
+        rio_grid::build_row_fg(
+            &row,
+            7,
+            0,
+            &[],
+            &Default::default(),
+            &renderer,
+            &TermColors::default(),
+            &mut rasterizer,
+            &mut grid,
+            32.0,
+            16.0,
+            40.0,
+            None,
+            &[],
+            None,
+            &fonts,
+            0,
+            None,
+            &mut fg,
+        );
+        let columns: Vec<_> = fg.iter().map(|g| g.grid_pos[0]).collect();
+        assert_eq!(columns, [0, 1, 2, 3, 4, 6]);
+        assert!(
+            fg[4].glyph_size[0] > 16,
+            "a trailing space leaves room for Option"
+        );
+        assert_eq!(
+            fg[1].glyph_size, fg[5].glyph_size,
+            "Option fits at the right edge"
+        );
+        let center_y =
+            |g: &CellText| i32::from(g.bearings[1]) - g.glyph_size[1] as i32 / 2;
+        assert!(
+            center_y(&fg[1]).abs_diff(center_y(&fg[4])) <= 3,
+            "fitting Option should keep it near the center of the full-size symbol"
+        );
+        for symbol in &fg[..3] {
+            let left = i32::from(symbol.bearings[0]);
+            let right = left + symbol.glyph_size[0] as i32;
+            assert!(left >= 0 && right <= 16, "symbol spans {left}..{right}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod compute_bg_color_tests {
     use super::*;

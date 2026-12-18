@@ -1312,7 +1312,7 @@ fn new_run_cache() -> Vec<Vec<RunCacheEntry>> {
 /// cell: UTF-16 code units on macOS (CoreText string indices), UTF-8
 /// bytes elsewhere (swash `cluster.source.start`).
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)] // `x` / `y` / `advance` kept for future kerning-aware layout
+#[allow(dead_code)] // `x` / `y` kept for future kerning-aware layout
 struct ShapedGlyph {
     id: u16,
     x: f32,
@@ -2048,6 +2048,51 @@ fn shape_cached(
     Some((ascent_px, advance))
 }
 
+fn fitted_symbol_size(font_px: u16, advance: f32, available: f32) -> Option<u16> {
+    (advance >= available + 1.0)
+        .then(|| ((font_px as f32 * available / advance) as u16).max(1))
+}
+
+fn is_single_cell_cluster(
+    glyphs: &[ShapedGlyph],
+    i: usize,
+    cell_starts: &[u32],
+    cell: usize,
+) -> bool {
+    let cluster = glyphs[i].cluster;
+    cluster == cell_starts[cell]
+        && (i == 0 || glyphs[i - 1].cluster != cluster)
+        && glyphs.get(i + 1).map(|next| next.cluster)
+            == cell_starts.get(cell + 1).copied()
+}
+
+fn is_single_cell_symbol(sq: Square) -> bool {
+    use rio_backend::sugarloaf::swash::text::{Category, Codepoint};
+
+    !sq.is_bg_only()
+        && !sq.c().is_ascii()
+        && sq.wide() == Wide::Narrow
+        && !sq.has_grapheme()
+        && matches!(
+            sq.c().category(),
+            Category::OtherSymbol | Category::MathSymbol
+        )
+}
+
+fn symbol_room(
+    row: &Row<Square>,
+    col: usize,
+    cols: usize,
+    preedit: Option<&PreeditRow<'_>>,
+) -> u16 {
+    if (col > 0 && is_single_cell_symbol(row[Column(col - 1)]))
+        || preedit.is_some_and(|p| p.cell(col + 1).is_some())
+    {
+        return 1;
+    }
+    glyph_room(row, col, cols)
+}
+
 /// Run-level fg emission. Shapes once per run, emits one CellText per
 /// shaped glyph. Works on both macOS (CoreText) and non-macOS (swash).
 ///
@@ -2224,7 +2269,7 @@ pub fn build_row_fg<P: GridPalette>(
                 cell_w_u32,
                 cell_h,
                 color,
-                custom_glyph_room(row, x, cols),
+                glyph_room(row, x, cols),
                 |rasterizer| {
                     primary_ascent_px(rasterizer, font_library, size_u16, size_bucket)
                 },
@@ -2535,7 +2580,10 @@ pub fn build_row_fg<P: GridPalette>(
         let (synthetic_bold, synthetic_italic) =
             rasterizer.get_synthesis(font_id, font_library);
 
-        // Collect (glyph_id, cell_offset) pairs by walking the shape
+        let can_fit_symbols =
+            !is_emoji && run_style_flags & StyleFlags::ITALIC.bits() as u8 == 0;
+
+        // Collect glyphs and their fitted sizes by walking the shape
         // result alongside a monotonic cluster → cell-offset cursor.
         // Done up-front so we can release borrows on `rasterizer`
         // before the emit loop (which takes `&mut rasterizer` for the
@@ -2549,7 +2597,7 @@ pub fn build_row_fg<P: GridPalette>(
         // (ASCII identifiers, short bursts of non-ligature text)
         // entirely on the stack — no heap touch. Ligature-heavy or
         // shaped emoji runs that outgrow 64 slots spill to heap once.
-        let mut glyph_emits: SmallVec<[(u16, u16); 64]> = SmallVec::new();
+        let mut glyph_emits: SmallVec<[(u16, u16, Option<u16>); 64]> = SmallVec::new();
         {
             let glyphs = &run_cache_get(&mut rasterizer.run_cache, hash)
                 .expect("just inserted")
@@ -2561,31 +2609,29 @@ pub fn build_row_fg<P: GridPalette>(
             // miscount: cells with combining marks contribute several
             // chars each.
             let cell_starts = &rasterizer.run_cell_starts;
-            for g in glyphs {
+            for (i, g) in glyphs.iter().enumerate() {
                 while (cell_idx_in_run as usize + 1) < cell_starts.len()
                     && cell_starts[cell_idx_in_run as usize + 1] <= g.cluster
                 {
                     cell_idx_in_run = cell_idx_in_run.saturating_add(1);
                 }
-                glyph_emits.push((g.id, cell_idx_in_run));
+                let cell = cell_idx_in_run as usize;
+                let grid_col = rasterizer.run_cell_columns[cell];
+                let fitted = if g.advance > cell_w
+                    && can_fit_symbols
+                    && is_single_cell_symbol(row[Column(grid_col as usize)])
+                    && is_single_cell_cluster(glyphs, i, cell_starts, cell)
+                {
+                    let room = symbol_room(row, grid_col as usize, cols, preedit);
+                    fitted_symbol_size(size_u16, g.advance, cell_w * f32::from(room))
+                } else {
+                    None
+                };
+                glyph_emits.push((g.id, grid_col, fitted));
             }
         }
 
-        for &(glyph_id, cell_idx_in_run) in &glyph_emits {
-            // Map the appended-cell index back to its actual grid
-            // column. Spacer cells were skipped from the run text so
-            // `cell_idx_in_run` no longer equals `column - run_start`;
-            // the parallel `run_cell_columns` table records the source
-            // column for each appended cell.
-            let grid_col = rasterizer
-                .run_cell_columns
-                .get(cell_idx_in_run as usize)
-                .copied()
-                .unwrap_or((run_start as u16).saturating_add(cell_idx_in_run));
-            if (grid_col as usize) >= cols {
-                continue;
-            }
-
+        for &(glyph_id, grid_col, fitted) in &glyph_emits {
             let Some((_, slot, is_color)) = ensure_glyph_by_id(
                 rasterizer,
                 grid,
@@ -2593,6 +2639,7 @@ pub fn build_row_fg<P: GridPalette>(
                 glyph_id,
                 size_bucket,
                 size_u16,
+                fitted,
                 cell_h,
                 ascent_px,
                 is_emoji,
@@ -2607,10 +2654,8 @@ pub fn build_row_fg<P: GridPalette>(
 
             // Pull fg from the cluster's first cell. Non-ligature runs
             // end up with one cluster per cell (per-cell colour);
-            // ligatures take the first cluster cell's colour. Mapped
-            // through `run_cell_columns` for the same reason as
-            // `grid_col` above.
-            let src_col = (grid_col as usize).min(cols.saturating_sub(1));
+            // ligatures take the first cluster cell's colour.
+            let src_col = grid_col as usize;
             let src_sq = row[Column(src_col)];
             let src_style = resolve_style(row_styles, src_col);
             let (atlas, color) = if is_color {
@@ -2908,6 +2953,7 @@ fn emit_preedit_cluster(
             glyph_id,
             size_bucket,
             size_u16,
+            None,
             cell_h,
             ascent_px,
             is_emoji,
@@ -2978,10 +3024,10 @@ fn custom_glyph_span(declared_width: u8, room: u16) -> u16 {
     (declared_width as u16).clamp(1, 2).min(room)
 }
 
-/// How many cells a registered glyph at `col` may paint across (§8.5.2):
+/// How many cells a glyph at `col` may paint across (§8.5.2):
 /// a `width=2` glyph needs a blank cell to overflow into, which the last
 /// column doesn't have and a client may have failed to leave.
-fn custom_glyph_room(row: &Row<Square>, col: usize, cols: usize) -> u16 {
+fn glyph_room(row: &Row<Square>, col: usize, cols: usize) -> u16 {
     let next_is_blank = col + 1 < cols && {
         let next = row[Column(col + 1)];
         !is_skipped_spacer(next)
@@ -3018,7 +3064,7 @@ fn custom_glyph_ink_covered(
         && bound_glyph_version(extras_table, sq)
             .and_then(|version| registry.get_version(version))
             .is_some_and(|entry| {
-                let room = custom_glyph_room(row, col, cols);
+                let room = glyph_room(row, col, cols);
                 pre.covers_ink(col, custom_glyph_span(entry.width, room) as usize)
             })
 }
@@ -3191,6 +3237,7 @@ fn ensure_glyph_by_id(
     glyph_id: u16,
     size_bucket: u16,
     size_u16: u16,
+    fitted: Option<u16>,
     cell_h: f32,
     ascent_px: i16,
     is_emoji: bool,
@@ -3199,7 +3246,7 @@ fn ensure_glyph_by_id(
 ) -> Option<(GlyphKey, AtlasSlot, bool)> {
     let key = GlyphKey {
         font_id,
-        glyph_id: glyph_id as u32,
+        glyph_id: u32::from(glyph_id) | (u32::from(fitted.unwrap_or(0)) << 16),
         size_bucket,
     };
     if let Some(slot) = grid.lookup_glyph(key) {
@@ -3214,7 +3261,7 @@ fn ensure_glyph_by_id(
         rasterizer,
         font_id,
         glyph_id,
-        size_u16,
+        fitted.unwrap_or(size_u16),
         is_emoji,
         synthetic_bold,
         synthetic_italic,
@@ -3227,7 +3274,14 @@ fn ensure_glyph_by_id(
     let bearing_y = {
         let top_i16 = raw.top.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
         let cell_h_i16 = cell_h.round().clamp(0.0, i16::MAX as f32) as i16;
-        cell_h_i16.saturating_sub(ascent_px).saturating_add(top_i16)
+        let rise = fitted.map_or(0, |px| {
+            let ascent_midpoint = ascent_px as f32 / 2.0;
+            (ascent_midpoint * (1.0 - px as f32 / size_u16 as f32)).round() as i16
+        });
+        cell_h_i16
+            .saturating_sub(ascent_px)
+            .saturating_add(top_i16)
+            .saturating_add(rise)
     };
     let raster = RasterizedGlyph {
         width: raw.width.min(u16::MAX as u32) as u16,
@@ -3434,7 +3488,7 @@ impl CustomGlyphIds {
 /// earlier registrations become unreachable and go when the atlas next
 /// fills and is cleared.
 ///
-/// `max_span` is [`custom_glyph_room`] for this cell.
+/// `max_span` is [`glyph_room`] for this cell.
 ///
 /// `primary_ascent` yields the primary font's ascent, which is where
 /// text sits in the cell. It is only called for a registration using
@@ -3673,6 +3727,65 @@ fn rasterize_glyph_native(
         is_color,
         bytes: image.data,
     })
+}
+
+#[cfg(test)]
+mod symbol_tests {
+    use super::*;
+    use preedit::PreeditCursor;
+    use rio_backend::crosswords::square::CellFlags;
+
+    #[test]
+    fn ligatures_and_multi_glyph_clusters_keep_their_size() {
+        let glyph = |cluster| ShapedGlyph {
+            id: 1,
+            x: 0.0,
+            y: 0.0,
+            advance: 32.0,
+            cluster,
+        };
+        let starts = [0, 1, 2, 3];
+        let glyphs = [glyph(0), glyph(2), glyph(2), glyph(3)];
+        assert!(!is_single_cell_cluster(&glyphs, 0, &starts, 0));
+        assert!(!is_single_cell_cluster(&glyphs, 1, &starts, 2));
+        assert!(!is_single_cell_cluster(&glyphs, 2, &starts, 2));
+        assert!(is_single_cell_cluster(&glyphs, 3, &starts, 3));
+    }
+
+    #[test]
+    fn rounding_cell_width_keeps_normal_symbols_at_full_size() {
+        assert_eq!(fitted_symbol_size(28, 16.40625, 16.0), None);
+        assert_eq!(fitted_symbol_size(32, 25.4375, 16.0), Some(20));
+    }
+
+    #[test]
+    fn only_standalone_symbols_can_shrink() {
+        let mut arrow = Square::from_char('\u{2192}');
+        assert!(is_single_cell_symbol(arrow));
+        arrow.insert_cell_flag(CellFlags::GRAPHEME);
+        assert!(!is_single_cell_symbol(arrow));
+        let mut wide = Square::from_char('\u{1f600}');
+        wide.set_wide(Wide::Wide);
+        assert!(!is_single_cell_symbol(wide));
+        for ch in ['=', '가', '\u{e0b0}'] {
+            assert!(!is_single_cell_symbol(Square::from_char(ch)));
+        }
+    }
+
+    #[test]
+    fn only_isolated_symbols_can_use_an_empty_neighbour() {
+        let mut row = Row::new(3);
+        row[Column(1)] = Square::from_char('\u{2325}');
+        assert_eq!(symbol_room(&row, 1, 3, None), 2);
+        let line = PreeditLine::new("x", PreeditCursor::Byte(0), 0, 2, 3).unwrap();
+        let preedit = PreeditRow {
+            line: &line,
+            block_bg: [0; 4],
+        };
+        assert_eq!(symbol_room(&row, 1, 3, Some(&preedit)), 1);
+        row[Column(0)] = Square::from_char('\u{2303}');
+        assert_eq!(symbol_room(&row, 1, 3, None), 1);
+    }
 }
 
 #[cfg(test)]
@@ -4242,19 +4355,19 @@ mod custom_glyph_tests {
     #[test]
     fn a_wide_glyph_needs_a_blank_next_cell_inside_the_grid() {
         let mut row: Row<Square> = Row::new(3);
-        assert_eq!(custom_glyph_room(&row, 0, 3), 2, "next cell is empty");
-        assert_eq!(custom_glyph_room(&row, 2, 3), 1, "last column");
+        assert_eq!(glyph_room(&row, 0, 3), 2, "next cell is empty");
+        assert_eq!(glyph_room(&row, 2, 3), 1, "last column");
 
         row[Column(1)] = Square::from_char(' ');
-        assert_eq!(custom_glyph_room(&row, 0, 3), 2, "a space is blank");
+        assert_eq!(glyph_room(&row, 0, 3), 2, "a space is blank");
 
         row[Column(1)] = Square::from_char('x');
-        assert_eq!(custom_glyph_room(&row, 0, 3), 1, "next cell has text");
+        assert_eq!(glyph_room(&row, 0, 3), 1, "next cell has text");
 
         let mut marked = Square::from_char(' ');
         marked.insert_cell_flag(CellFlags::GRAPHEME);
         row[Column(1)] = marked;
-        assert_eq!(custom_glyph_room(&row, 0, 3), 1, "a space with a mark");
+        assert_eq!(glyph_room(&row, 0, 3), 1, "a space with a mark");
     }
 }
 
