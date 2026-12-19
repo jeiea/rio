@@ -31,6 +31,7 @@ pub struct HintState {
 pub struct HintMatch {
     /// The text that was matched
     pub text: String,
+    pub is_hyperlink: bool,
 
     /// Start position of the match
     pub start: Pos,
@@ -226,8 +227,11 @@ impl HintState {
                 else {
                     continue;
                 };
-                self.matches
-                    .push(row.grid_match(term, range).with_hint(hint.clone()));
+                let matched = row.grid_match(term, range);
+                if hint.hyperlinks && matched.overlaps_hyperlink(term) {
+                    continue;
+                }
+                self.matches.push(matched.with_hint(hint.clone()));
             }
         }
     }
@@ -278,6 +282,7 @@ impl HintState {
 
                 self.matches.push(HintMatch {
                     text: link.uri().to_string(),
+                    is_hyperlink: true,
                     start: Pos::new(line, Column(start_col)),
                     end: Pos::new(line, Column(end_col - 1)),
                     hint: hint.clone(),
@@ -291,6 +296,9 @@ impl HintState {
     fn generate_labels(&mut self) {
         self.labels.clear();
         let mut generator = LabelGenerator::new(&self.alphabet);
+        if self.matches.iter().any(|m| m.is_hyperlink) {
+            generator.reserve_prefixes_for(self.matches.len());
+        }
 
         for _ in 0..self.matches.len() {
             self.labels.push(generator.next());
@@ -309,6 +317,15 @@ impl LabelGenerator {
         Self {
             alphabet: alphabet.chars().collect(),
             indices: vec![0],
+        }
+    }
+
+    fn reserve_prefixes_for(&mut self, count: usize) {
+        let mut available = self.alphabet.len();
+        let extra_per_prefix = available.saturating_sub(1);
+        while available < count && extra_per_prefix > 0 {
+            self.increment();
+            available += extra_per_prefix;
         }
     }
 
@@ -356,9 +373,15 @@ pub struct GridMatch {
 }
 
 impl GridMatch {
+    fn overlaps_hyperlink<T: EventListener>(&self, term: &Crosswords<T>) -> bool {
+        (self.start.col.0..=self.end.col.0)
+            .any(|col| term.grid[self.start.row][Column(col)].has_hyperlink())
+    }
+
     pub fn with_hint(self, hint: Rc<Hint>) -> HintMatch {
         HintMatch {
             text: self.text,
+            is_hyperlink: false,
             start: self.start,
             end: self.end,
             hint,
@@ -754,6 +777,7 @@ mod tests {
         state.matches = vec![
             HintMatch {
                 text: "match0".to_string(),
+                is_hyperlink: false,
                 start: rio_backend::crosswords::pos::Pos::new(
                     rio_backend::crosswords::pos::Line(0),
                     rio_backend::crosswords::pos::Column(0),
@@ -776,6 +800,7 @@ mod tests {
             },
             HintMatch {
                 text: "match1".to_string(),
+                is_hyperlink: false,
                 start: rio_backend::crosswords::pos::Pos::new(
                     rio_backend::crosswords::pos::Line(0),
                     rio_backend::crosswords::pos::Column(10),
@@ -992,6 +1017,69 @@ mod tests {
         }
 
         term
+    }
+
+    #[test]
+    fn keyboard_hints_prefer_link_targets_to_paths_in_their_labels() {
+        let mut term = mock_term(&" ".repeat(64));
+        let mut parser = rio_backend::performer::handler::Processor::default();
+        let uri = "file:///D:/src/main.rs#L2C3";
+        let rule = Hint {
+            regex: Some(r"[a-z]+\.rs".into()),
+            post_processing: false,
+            ..Hints::default().rules.remove(0)
+        };
+        for label in ["main.rs", "구현 main.rs"] {
+            parser.advance(
+                &mut term,
+                format!("\r\x1b]8;;{uri}\x07{label}\x1b]8;;\x07 lib.rs").as_bytes(),
+            );
+            for hyperlinks in [true, false] {
+                let mut state = HintState::new("jf".into());
+                state.start(Rc::new(Hint {
+                    hyperlinks,
+                    ..rule.clone()
+                }));
+                state.update_matches(&term);
+                let targets: Vec<_> =
+                    state.matches().iter().map(|m| m.text.as_str()).collect();
+                assert_eq!(
+                    targets,
+                    [if hyperlinks { uri } else { "main.rs" }, "lib.rs"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn adding_a_link_keeps_every_visible_path_selectable() {
+        let alphabet = "jfkdls;ahgurieowpq";
+        let uri = "file:///D:/src/main.rs";
+        for count in [18, 19, 36] {
+            let paths = "lib.rs ".repeat(count - 1);
+            let mut term = mock_term(&" ".repeat(paths.len() + 8));
+            rio_backend::performer::handler::Processor::default().advance(
+                &mut term,
+                format!("{paths}\x1b]8;;{uri}\x07main.rs\x1b]8;;\x07").as_bytes(),
+            );
+            let mut state = HintState::new(alphabet.into());
+            state.start(Rc::new(Hint {
+                regex: Some(r"[a-z]+\.rs".into()),
+                persist: true,
+                ..Hints::default().rules.remove(0)
+            }));
+            state.update_matches(&term);
+            assert_eq!(state.matches().len(), count);
+            for (index, label) in state.visible_labels() {
+                let selected = label
+                    .into_iter()
+                    .find_map(|key| state.keyboard_input(&term, key));
+                assert_eq!(
+                    selected.map(|m| m.start),
+                    Some(Pos::new(Line(0), Column(index * "lib.rs ".len())))
+                );
+            }
+        }
     }
 
     #[test]

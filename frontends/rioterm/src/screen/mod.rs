@@ -29,7 +29,6 @@ use crate::mouse::{calculate_mouse_position, Mouse};
 use crate::renderer::island::{self, TabStripLayout, ISLAND_HEIGHT};
 use crate::renderer::{utils::padding_top_from_config, Renderer};
 use crate::selection::{Selection, SelectionType};
-use core::fmt::Debug;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use rio_backend::clipboard::Clipboard;
 use rio_backend::clipboard::ClipboardType;
@@ -53,6 +52,7 @@ use rio_window::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use rio_window::window::CursorIcon;
 use std::error::Error;
 use std::ffi::OsStr;
+use std::process::Command;
 use touch::TouchPurpose;
 
 /// Maximum number of lines for the blocking search while still typing the search regex.
@@ -2429,6 +2429,7 @@ impl Screen<'_> {
 
         Some(crate::hints::HintMatch {
             text: hyperlink.uri().to_string(),
+            is_hyperlink: true,
             start: rio_backend::crosswords::pos::Pos::new(point.row, start_col),
             end: rio_backend::crosswords::pos::Pos::new(point.row, end_col),
             hint: hint_config,
@@ -2516,28 +2517,26 @@ impl Screen<'_> {
 
     pub fn exec<I, S>(&self, program: &str, args: I)
     where
-        I: IntoIterator<Item = S> + Debug + Copy,
+        I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        #[cfg(unix)]
-        {
-            let main_fd = *self.ctx().current().main_fd;
-            let shell_pid = &self.ctx().current().shell_pid;
-            match teletypewriter::spawn_daemon(program, args, main_fd, *shell_pid) {
-                Ok(_) => tracing::debug!("Launched {} with args {:?}", program, args),
-                Err(_) => {
-                    tracing::warn!("Unable to launch {} with args {:?}", program, args)
-                }
-            }
-        }
+        self.launch(Command::new(program).args(args));
+    }
 
+    fn launch(&self, command: &mut Command) {
+        #[cfg(unix)]
+        let result = teletypewriter::spawn_daemon_command(
+            command,
+            *self.ctx().current().main_fd,
+            self.ctx().current().shell_pid,
+        );
         #[cfg(windows)]
-        {
-            match teletypewriter::spawn_daemon(program, args) {
-                Ok(_) => tracing::debug!("Launched {} with args {:?}", program, args),
-                Err(_) => {
-                    tracing::warn!("Unable to launch {} with args {:?}", program, args)
-                }
+        let result = teletypewriter::spawn_daemon_command(command);
+
+        match result {
+            Ok(()) => tracing::debug!("Launched {:?}", command.get_program()),
+            Err(err) => {
+                tracing::warn!("Unable to launch {:?}: {err}", command.get_program())
             }
         }
     }
@@ -4988,6 +4987,9 @@ impl Screen<'_> {
     /// resolves to against the terminal's OSC 7 CWD when it names one that
     /// exists. URLs and non-existent paths come back unchanged.
     fn hint_open_target(&self, hint_match: &crate::hints::HintMatch) -> String {
+        if hint_match.is_hyperlink {
+            return hint_match.text.clone();
+        }
         // Cloned so the terminal lock is released before resolving, which
         // goes to the filesystem.
         let cwd = self
@@ -5044,18 +5046,21 @@ impl Screen<'_> {
                 }
             },
             HintAction::Command { command } => {
-                let arg_text = self.hint_open_target(hint_match);
-
-                match command {
-                    HintCommand::Simple(program) => {
-                        self.exec(program, [&arg_text]);
-                    }
+                let mut child = match command {
+                    HintCommand::Simple(program) => Command::new(program),
                     HintCommand::WithArgs { program, args } => {
-                        let mut all_args = args.clone();
-                        all_args.push(arg_text);
-                        self.exec(program, &all_args);
+                        let mut child = Command::new(program);
+                        child.args(args);
+                        child
                     }
-                }
+                };
+                let source = if hint_match.is_hyperlink {
+                    "hyperlink"
+                } else {
+                    "regex"
+                };
+                child.env("RIO_HINT_SOURCE", source);
+                self.launch(child.arg(self.hint_open_target(hint_match)));
             }
         }
     }

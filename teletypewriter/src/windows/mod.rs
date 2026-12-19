@@ -258,8 +258,11 @@ where
     I: IntoIterator<Item = S> + Copy,
     S: AsRef<OsStr>,
 {
-    Command::new(program)
-        .args(args)
+    spawn_daemon_command(Command::new(program).args(args))
+}
+
+pub fn spawn_daemon_command(command: &mut Command) -> io::Result<()> {
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

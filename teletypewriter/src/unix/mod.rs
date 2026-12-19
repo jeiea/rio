@@ -1095,9 +1095,15 @@ where
     I: IntoIterator<Item = S> + Copy,
     S: AsRef<std::ffi::OsStr>,
 {
-    let mut command = Command::new(program);
+    spawn_daemon_command(Command::new(program).args(args), main_fd, shell_pid)
+}
+
+pub fn spawn_daemon_command(
+    command: &mut Command,
+    main_fd: RawFd,
+    shell_pid: u32,
+) -> io::Result<()> {
     command
-        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
