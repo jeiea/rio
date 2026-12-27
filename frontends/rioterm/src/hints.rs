@@ -296,9 +296,7 @@ impl HintState {
     fn generate_labels(&mut self) {
         self.labels.clear();
         let mut generator = LabelGenerator::new(&self.alphabet);
-        if self.matches.iter().any(|m| m.is_hyperlink) {
-            generator.reserve_prefixes_for(self.matches.len());
-        }
+        generator.reserve_prefixes_for(self.matches.len());
 
         for _ in 0..self.matches.len() {
             self.labels.push(generator.next());
@@ -1107,32 +1105,43 @@ mod tests {
     }
 
     #[test]
-    fn adding_a_link_keeps_every_visible_path_selectable() {
+    fn typing_any_visible_label_selects_its_hint() {
         let alphabet = "jfkdls;ahgurieowpq";
-        let uri = "file:///D:/src/main.rs";
-        for count in [18, 19, 36] {
-            let paths = "lib.rs ".repeat(count - 1);
-            let mut term = mock_term(&" ".repeat(paths.len() + 8));
-            rio_backend::performer::handler::Processor::default().advance(
-                &mut term,
-                format!("{paths}\x1b]8;;{uri}\x07main.rs\x1b]8;;\x07").as_bytes(),
-            );
-            let mut state = HintState::new(alphabet.into());
-            state.start(Rc::new(Hint {
-                regex: Some(r"[a-z]+\.rs".into()),
-                persist: true,
-                ..Hints::default().rules.remove(0)
-            }));
-            state.update_matches(&term);
-            assert_eq!(state.matches().len(), count);
-            for (index, label) in state.visible_labels() {
-                let selected = label
-                    .into_iter()
-                    .find_map(|key| state.keyboard_input(&term, key));
-                assert_eq!(
-                    selected.map(|m| m.start),
-                    Some(Pos::new(Line(0), Column(index * "lib.rs ".len())))
-                );
+        let link = "\x1b]8;;file:///D:/src/main.rs\x07main.rs\x1b]8;;\x07";
+        for last_path in ["main.rs", link] {
+            for (count, reserved_keys) in [(18, 0), (19, 1), (36, 2), (55, 3)] {
+                let paths = "lib.rs ".repeat(count - 1);
+                let mut term = mock_term(&" ".repeat(paths.len() + 8));
+                rio_backend::performer::handler::Processor::default()
+                    .advance(&mut term, format!("{paths}{last_path}").as_bytes());
+
+                let mut state = HintState::new(alphabet.into());
+                state.start(Rc::new(Hint {
+                    regex: Some(r"[a-z]+\.rs".into()),
+                    persist: true,
+                    ..Hints::default().rules.remove(0)
+                }));
+                state.update_matches(&term);
+                assert_eq!(state.matches().len(), count);
+
+                let labels = state.visible_labels();
+                let one_key_labels: String = labels
+                    .iter()
+                    .filter(|(_, label)| label.len() == 1)
+                    .flat_map(|(_, label)| label)
+                    .collect();
+                assert_eq!(one_key_labels, alphabet[reserved_keys..]);
+
+                for (index, label) in labels {
+                    let selected = label
+                        .iter()
+                        .find_map(|&key| state.keyboard_input(&term, key));
+                    assert_eq!(
+                        selected.map(|m| m.start),
+                        Some(Pos::new(Line(0), Column(index * "lib.rs ".len()))),
+                        "label {label:?} of {count} hints ending with {last_path:?}"
+                    );
+                }
             }
         }
     }
